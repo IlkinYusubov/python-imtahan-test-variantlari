@@ -1,163 +1,205 @@
 import random
 import re
-import copy
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
-def kopyala_ve_deyis(source_para, doc, is_question=False, q_num=None, is_option=False, new_letter=None):
-    """Paraqrafı formatı (düstur, şəkil, qalınlıq) ilə birlikdə kopyalayır və köhnə nömrəni mütləq silir."""
-    p_new = doc.add_paragraph()
-    p_new._p.clear_content() # Boş yaranmış elementi təmizləyirik
-    
-    # Bütün XML elementlərini orijinaldan yeni paraqrafa kopyalayırıq
-    for child in source_para._p:
-        p_new._p.append(copy.deepcopy(child))
-        
-    # Əgər bu sualın ilk abzasıdırsa (yəni nömrələmə buradadırsa)
-    if is_question and q_num is not None:
-        full_text = p_new.text
-        # Köhnə nömrəni (məsələn: "172.", "5 )", " 10.") tam dəqiqliklə tapırıq
-        match = re.match(r'^\s*\d+[\.\)]\s*', full_text)
-        if match:
-            prefix_len = len(match.group(0))
-            chars_to_remove = prefix_len
-            
-            # Word-ün gizli bloklarından (run) köhnə nömrəyə aid hissələri kəsib atırıq
-            for run in p_new.runs:
-                if chars_to_remove == 0:
-                    break
-                run_len = len(run.text)
-                if run_len <= chars_to_remove:
-                    run.text = ""
-                    chars_to_remove -= run_len
-                else:
-                    run.text = run.text[chars_to_remove:]
-                    chars_to_remove = 0
-        
-        # Sətrin əvvəlinə mütləq olaraq 1-dən 25-ə qədər yeni nömrəmizi qoyuruq
-        if p_new.runs:
-            p_new.runs[0].text = f"{q_num}. " + p_new.runs[0].text
-            
-    # Əgər bu variantdırsa, eyni məntiqlə köhnə hərfi silib yenisini qoyuruq
-    elif is_option and new_letter is not None:
-        full_text = p_new.text
-        match = re.match(r'^\s*[A-Ea-e][\.\)]\s*', full_text)
-        if match:
-            prefix_len = len(match.group(0))
-            chars_to_remove = prefix_len
-            
-            for run in p_new.runs:
-                if chars_to_remove == 0:
-                    break
-                run_len = len(run.text)
-                if run_len <= chars_to_remove:
-                    run.text = ""
-                    chars_to_remove -= run_len
-                else:
-                    run.text = run.text[chars_to_remove:]
-                    chars_to_remove = 0
-        
-        if p_new.runs:
-            p_new.runs[0].text = f"{new_letter} " + p_new.runs[0].text
+W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+W_T_TAG = f'{{{W_NS}}}t'
 
-    return p_new
 
-def hazirla_testleri():
-    fayl_adi = "suallar.docx"
-    
-    try:
-        doc = Document(fayl_adi)
-    except Exception as e:
-        print(f"Xəta: '{fayl_adi}' faylı tapılmadı. Lütfən faylın adını yoxlayın.")
-        return
+def change_text_prefix(para, is_question, new_prefix):
+    """
+    Mətnin əvvəlindəki nömrəni/hərfi silir, şəkil və düsturlara toxunmur.
 
-    valid_questions = []
+    Kritik düzəliş: regex-i para.text-ə deyil, XML w:t nodlarının
+    birləşmiş mətninə tətbiq edirik. para.text Word-ün daxili node
+    bölünməsindən fərqlənə bilər; bu fərq '1800' əvəzinə '800' kimi
+    yanlış silintiyə səbəb olurdu.
+    """
+    # Bütün w:t nodlarını sırayla topla
+    t_nodes = list(para._p.iter(W_T_TAG))
+
+    # XML-dəki faktiki birləşmiş mətni al (para.text deyil!)
+    xml_text = ''.join(t.text or '' for t in t_nodes)
+
+    if is_question:
+        match = re.match(r'^\s*\d+[\.\)]\s*', xml_text)
+    else:
+        match = re.match(r'^\s*[A-Ea-e][\.\)]\s*', xml_text)
+
+    if match:
+        to_remove = len(match.group(0))
+        for t in t_nodes:
+            if to_remove == 0:
+                break
+            t_text = t.text or ''
+            if not t_text:
+                continue
+            if len(t_text) <= to_remove:
+                to_remove -= len(t_text)
+                t.text = ''
+            else:
+                t.text = t_text[to_remove:]
+                to_remove = 0
+
+    new_run = OxmlElement('w:r')
+    new_t = OxmlElement('w:t')
+    new_t.text = new_prefix
+    new_t.set(qn('xml:space'), 'preserve')
+    new_run.append(new_t)
+
+    pPr = para._p.find(qn('w:pPr'))
+    if pPr is not None:
+        pPr.addnext(new_run)
+    else:
+        para._p.insert(0, new_run)
+
+
+def parse_document(doc):
+    """Sənəddəki sualları və variantları qruplaşdırır."""
+    questions = []
     current_q_paras = []
-    current_opts_paras = []
+    current_opts = []
+    current_opt_paras = []
+    state = 'WAIT'
 
-    # Sualları və variantları ayıran alqoritm
+    def save_question():
+        if len(current_opts) == 4 and current_opt_paras:
+            questions.append({
+                'q_paras': list(current_q_paras),
+                'opts': current_opts + [current_opt_paras],
+                'correct_idx': 0
+            })
+
     for para in doc.paragraphs:
         text = para.text.strip()
-        if not text:
-            continue
-            
-        if re.match(r'^[A-Ea-e][\.\)]\s*', text):
-            current_opts_paras.append(para)
+        match_opt = re.match(r'^[A-Ea-e][\.\)]\s*', text)
+        match_q = re.match(r'^\d+[\.\)]\s*', text)
+
+        if match_q:
+            if state == 'O':
+                save_question()
+            current_q_paras = [para]
+            current_opts = []
+            current_opt_paras = []
+            state = 'Q'
+        elif match_opt and state in ('Q', 'O'):
+            if state == 'Q':
+                state = 'O'
+                current_opt_paras = [para]
+            else:
+                current_opts.append(current_opt_paras)
+                current_opt_paras = [para]
         else:
-            if current_q_paras and len(current_opts_paras) == 5:
-                valid_questions.append({
-                    'q_paras': current_q_paras,
-                    'opts_paras': current_opts_paras,
-                    'correct_idx': 0 
-                })
-                current_q_paras = []
-                current_opts_paras = []
-            elif current_q_paras and len(current_opts_paras) != 0 and len(current_opts_paras) != 5:
-                current_q_paras = []
-                current_opts_paras = []
-                
-            current_q_paras.append(para)
+            if state == 'Q':
+                current_q_paras.append(para)
+            elif state == 'O':
+                current_opt_paras.append(para)
 
-    # Sonuncu sual üçün yoxlama
-    if current_q_paras and len(current_opts_paras) == 5:
-        valid_questions.append({
-            'q_paras': current_q_paras,
-            'opts_paras': current_opts_paras,
-            'correct_idx': 0
-        })
+    if state == 'O':
+        save_question()
 
-    print(f"Ümumi tapılan uyğun (5 variantlı) sual sayı: {len(valid_questions)}")
+    return questions
 
-    if len(valid_questions) < 25:
-        print("Xəta: Sənəddə kifayət qədər (ən azı 25 ədəd) 5 variantlı sual tapılmadı!")
+
+def select_unique_indices(num_questions, num_variants, per_variant):
+    all_indices = list(range(num_questions))
+
+    if num_questions >= num_variants * per_variant:
+        shuffled = all_indices[:]
+        random.shuffle(shuffled)
+        return [shuffled[i * per_variant:(i + 1) * per_variant] for i in range(num_variants)]
+    else:
+        print(f"⚠️  Xəbərdarlıq: Sual sayı ({num_questions}) tam unikal bölüşdürmə üçün "
+              f"kifayət etmir ({num_variants} x {per_variant} = {num_variants * per_variant} lazımdır). "
+              f"Suallar variantlar arasında təkrarlana bilər.")
+        return [random.sample(all_indices, per_variant) for _ in range(num_variants)]
+
+
+def hazirla_testleri():
+    fayl_adi = 'suallar.docx'
+    test_adlari = ['A', 'B', 'C', 'D', 'E']
+    opt_letters  = ['A', 'B', 'C', 'D', 'E']
+    PER_VARIANT  = 25
+
+    try:
+        master_doc = Document(fayl_adi)
+        num_questions = len(parse_document(master_doc))
+    except Exception as e:
+        print(f"Xəta: '{fayl_adi}' faylı tapılmadı və ya açıla bilmədi: {e}")
         return
 
-    test_adlari = ['A', 'B', 'C', 'D', 'E']
-    opt_letters = ['A', 'B', 'C', 'D', 'E']
-    
+    print(f"Ümumi tapılan uyğun (5 variantlı) sual sayı: {num_questions}")
+
+    if num_questions < PER_VARIANT:
+        print(f"Xəta: Sənəddə kifayət qədər (ən azı {PER_VARIANT}) sual tapılmadı!")
+        return
+
+    variant_indices = select_unique_indices(num_questions, len(test_adlari), PER_VARIANT)
+
     cavab_doc = Document()
     cavab_doc.add_heading('Cavab Açarları', 0)
-    
-    for hərf in test_adlari:
-        random_questions = random.sample(valid_questions, 25)
-        
-        test_doc = Document()
-        test_doc.add_heading(f'Sınaq İmtahanı - {hərf}', 0)
-        
+
+    for v_idx, hərf in enumerate(test_adlari):
+        test_doc = Document(fayl_adi)
+        questions = parse_document(test_doc)
+
         cavab_doc.add_heading(f'{hərf} Açarı', 1)
-        
-        for q_idx, q_data in enumerate(random_questions, 1):
-            
-            # Sualın paraqraflarını kopyalayırıq
-            for i, q_para in enumerate(q_data['q_paras']):
+
+        body = test_doc._body._body
+        original_elements = [p._element for p in test_doc.paragraphs]
+        elements_to_keep = set()
+
+        h_para = test_doc.add_paragraph()
+        h_run  = h_para.add_run(f'Sınaq İmtahanı - {hərf}')
+        h_run.bold = True
+        elements_to_keep.add(h_para._element)
+
+        selected = list(variant_indices[v_idx])
+        random.shuffle(selected)
+
+        for q_idx, original_q_idx in enumerate(selected, 1):
+            q_data = questions[original_q_idx]
+
+            for i, para in enumerate(q_data['q_paras']):
+                body.append(para._element)
+                elements_to_keep.add(para._element)
                 if i == 0:
-                    # Yalnız ilk abzasda təmizləmə edib 1-dən 25-ə nömrələyirik
-                    kopyala_ve_deyis(q_para, test_doc, is_question=True, q_num=q_idx)
-                else:
-                    kopyala_ve_deyis(q_para, test_doc)
-            
-            # Variantları qarışdırırıq
+                    change_text_prefix(para, True, f'{q_idx}. ')
+
             opt_indices = list(range(5))
             random.shuffle(opt_indices)
-            
-            correct_letter = ''
-            for new_opt_idx, original_opt_idx in enumerate(opt_indices):
-                yeni_herf = opt_letters[new_opt_idx] + ")"
-                original_para = q_data['opts_paras'][original_opt_idx]
-                
-                # Yeni variant hərfini qoyuruq
-                kopyala_ve_deyis(original_para, test_doc, is_option=True, new_letter=yeni_herf)
-                
-                if original_opt_idx == q_data['correct_idx']:
-                    correct_letter = opt_letters[new_opt_idx]
-            
-            cavab_doc.add_paragraph(f"{q_idx}. {correct_letter}")
-            test_doc.add_paragraph("") 
-            
-        test_doc.save(f'Test_{hərf}.docx')
-        print(f"✅ Test_{hərf}.docx faylı yaradıldı və nömrələr tam təmizlənib 1-25 edildi.")
-        
-    cavab_doc.save('Cavab_Acari.docx')
-    print("\n✅ Bütün düzgün cavablar 'Cavab_Acari.docx' faylına yazıldı.")
 
-if __name__ == "__main__":
+            correct_letter = ''
+            for new_opt_idx, orig_opt_idx in enumerate(opt_indices):
+                yeni_herf = opt_letters[new_opt_idx] + ')'
+                for j, para in enumerate(q_data['opts'][orig_opt_idx]):
+                    body.append(para._element)
+                    elements_to_keep.add(para._element)
+                    if j == 0:
+                        change_text_prefix(para, False, f'{yeni_herf} ')
+
+                if orig_opt_idx == q_data['correct_idx']:
+                    correct_letter = opt_letters[new_opt_idx]
+
+            cavab_doc.add_paragraph(f'{q_idx}. {correct_letter}')
+
+            blank_p = test_doc.add_paragraph('')
+            elements_to_keep.add(blank_p._element)
+
+        for el in original_elements:
+            if el not in elements_to_keep:
+                parent = el.getparent()
+                if parent is not None:
+                    parent.remove(el)
+
+        test_doc.save(f'Test_{hərf}.docx')
+        print(f"✅ Test_{hərf}.docx yaradıldı ({PER_VARIANT} unikal sual).")
+
+    cavab_doc.save('Cavab_Acari.docx')
+    print("\n✅ Bütün cavablar 'Cavab_Acari.docx' faylına yazıldı.")
+
+
+if __name__ == '__main__':
     hazirla_testleri()
